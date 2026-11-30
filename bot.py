@@ -26,6 +26,10 @@ BOT_TOKEN      = os.environ.get('BOT_TOKEN', '')
 SOURCE_GROUP   = os.environ.get('SOURCE_GROUP', '')
 DEST_GROUP     = os.environ.get('DEST_GROUP', '')
 SESSION_STRING = os.environ.get('SESSION_STRING', '')
+# Extra groups whose signals are only saved to the signal store (nothing is forwarded to DEST_GROUP).
+# Comma-separated usernames or numeric chat IDs, e.g.  EXTRA_SOURCE_GROUPS=pocket24horas,-1001234567890
+# The account of SESSION_STRING must be a member of each one.
+EXTRA_SOURCE_GROUPS_RAW = os.environ.get('EXTRA_SOURCE_GROUPS', '')
 
 # ── Message tracking (for edit sync) ──────────────────────────
 message_map          = {}  # {source_msg_id: dest_msg_id}
@@ -3891,6 +3895,31 @@ async def run_bot():
     except Exception as e:
         logger.error(f"❌ userbot could not resolve destination group: {e}")
         return False
+
+    # ── Extra groups: saved to the signal store only, never forwarded ──
+    extra_sources = []
+    for raw in [g.strip() for g in EXTRA_SOURCE_GROUPS_RAW.split(',') if g.strip()]:
+        try:
+            entity = await userbot.get_entity(int(raw) if re.fullmatch(r'-?\d+', raw) else raw)
+            extra_sources.append(entity)
+            logger.info(f"✅ Extra source (store only): {getattr(entity, 'title', raw)}")
+        except Exception as e:
+            logger.error(f"❌ Extra source '{raw}' error: {e}")  # the rest of the bot keeps running
+
+    if extra_sources:
+        @userbot.on(events.NewMessage(chats=extra_sources))
+        async def extra_handler(event):
+            message = event.message
+            text = message.text or message.caption or ''
+            if not text.strip():
+                return
+            try:
+                chat = await event.get_chat()
+                name = (getattr(chat, 'title', None) or str(event.chat_id)).strip()
+                store.save_signal(message.id, text, source_name=name)
+                logger.info(f"📥 Saved to store from {name}: {text[:50]!r}")
+            except Exception as e:
+                logger.error(f"❌ Extra source store error: {e}")
 
     # ── NEW MESSAGE Handler ────────────────────────────────────
     @userbot.on(events.NewMessage(chats=source_entity))
