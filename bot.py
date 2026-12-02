@@ -1086,8 +1086,9 @@ def setup_agent_handler(bot):
 
 # ══════════════════════════════════════════════════════════════
 # Added groups: the owner pastes a group's name in this bot and picks
-#   A — store only (Pocket Escalator can trade it, nothing is forwarded), or
-#   B — store + forward (also sent on to the community group).
+#   A — store only (Pocket Escalator can trade it, nothing is forwarded),
+#   B — store + forward to the community group, or
+#   C — forward only (no store) to the groups or channels chosen from a numbered list.
 # The list is saved in DATA_DIR (the Railway volume), so redeploys keep it.
 # Only the account behind SESSION_STRING (the bot owner) can add or remove groups.
 # ══════════════════════════════════════════════════════════════
@@ -1100,22 +1101,53 @@ _BOT = None
 _DEST = {}               # the community group, as seen by the bot and by the userbot
 _BLOCKED_CHAT_IDS = set()  # the main source group and the community group can't be added again
 
-watched_groups = {}      # {chat_id: {"title": str, "forward": bool, "source": "env" | "added"}}
+# {chat_id: {"title": str, "mode": "store" | "fwd" | "send", "dests": [{"chat_id", "title"}], "source": "env" | "added"}}
+#   store = A (store only), fwd = B (store + community group), send = C (forward only, to "dests")
+watched_groups = {}
 pending_add = {}         # {user_id: True} while waiting for a pasted group name
-pending_choice = {}      # {user_id: {"options": {chat_id: title}, "chat_id": int, "title": str}}
+pending_choice = {}      # {user_id: {"options": {...}, "chat_id", "title", "dest_options", "dest_page", "dest_selected"}}
+DEST_PAGE_SIZE = 10
+DEST_LIST_LIMIT = 300
+
+# ── Option C filter: only promo lines are taken out (a line with a link, or with a @username / promo name) ──
+_LINK_RE = re.compile(
+    r"(?i)(https?://|www\.|t\.me/|telegram\.me/|tg://|\b[a-z0-9-]+\.(?:com|net|org|io|me|co|app|link|ly|info|xyz|site|online|ng)\b)")
+_HANDLE_RE = re.compile(r"(?<![\w])@[A-Za-z0-9_]{4,}")
+_PROMO_NAMES = ("isaacgodwiin", "isaac godwin")
+
+
+def is_promo_line(line):
+    lowered = line.lower()
+    return bool(_LINK_RE.search(line) or _HANDLE_RE.search(line) or any(n in lowered for n in _PROMO_NAMES))
+
+
+def strip_promo_lines(text):
+    """Option C: every line is kept as it is, except lines with a link, a @username or a promo name."""
+    kept = [l for l in (text or '').split('\n') if not is_promo_line(l)]
+    return re.sub(r'\n{3,}', '\n\n', '\n'.join(kept)).strip()
+
+
+def _mode_of(cfg):
+    return cfg.get("mode", "store")
 
 
 def _load_added_groups():
     try:
         with open(ADDED_GROUPS_FILE, 'r', encoding='utf-8') as f:
             items = json.load(f)
-        return [i for i in items if isinstance(i, dict) and 'chat_id' in i and 'title' in i]
     except (OSError, ValueError):
         return []
+    groups = []
+    for i in items:
+        if not (isinstance(i, dict) and 'chat_id' in i and 'title' in i):
+            continue
+        mode = i.get('mode') or ('fwd' if i.get('forward') else 'store')  # files saved before option C
+        groups.append({"chat_id": i['chat_id'], "title": i['title'], "mode": mode, "dests": i.get('dests') or []})
+    return groups
 
 
 def _save_added_groups():
-    items = [{"chat_id": cid, "title": c["title"], "forward": c["forward"]}
+    items = [{"chat_id": cid, "title": c["title"], "mode": _mode_of(c), "dests": c.get("dests", [])}
              for cid, c in watched_groups.items() if c["source"] == "added"]
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
@@ -1127,8 +1159,14 @@ def _save_added_groups():
         return False
 
 
-def _mode_label(forward):
-    return "store + forward" if forward else "store only"
+def _mode_label(cfg):
+    mode = _mode_of(cfg)
+    if mode == "fwd":
+        return "B · store + forward to the community"
+    if mode == "send":
+        names = ", ".join(d["title"] for d in cfg.get("dests", [])) or "no destination"
+        return f"C · forward only to {names}"
+    return "A · store only"
 
 
 async def find_groups_by_name(name):
@@ -1158,6 +1196,18 @@ async def find_groups_by_name(name):
     return found[:5]
 
 
+async def _load_dest_options(source_id):
+    """The groups and channels the owner's account is in, newest chats first, without the source group itself."""
+    options = []
+    async for dialog in _USERBOT.iter_dialogs():
+        if not (dialog.is_group or dialog.is_channel) or dialog.id == source_id:
+            continue
+        options.append((dialog.id, (dialog.name or '').strip() or str(dialog.id)))
+        if len(options) >= DEST_LIST_LIMIT:
+            break
+    return options
+
+
 def _is_owner(event):
     return OWNER_ID is not None and event.sender_id == OWNER_ID
 
@@ -1167,12 +1217,43 @@ def _mode_prompt(user_id, chat_id, title):
     choice["chat_id"] = chat_id
     choice["title"] = title
     text = (f"✅ Found: {title}\n\nHow should I handle its signals?\n\n"
-            "A — Store only: Pocket Escalator can trade them. Nothing is sent to your community.\n\n"
-            "B — Store + forward: also sends every post to your community group.")
+            "A — Store only: Pocket Escalator can trade them. Nothing is sent to any group.\n\n"
+            "B — Store + forward: also sends every post to your community group.\n\n"
+            "C — Forward only: no store. Sends the posts to the groups or channels you pick from a list. "
+            "Lines with a link or a @username are left out.")
     buttons = [[Button.inline("A · Store only", b"addgroup:mode:store")],
                [Button.inline("B · Store + forward", b"addgroup:mode:fwd")],
+               [Button.inline("C · Forward only", b"addgroup:mode:send")],
                [Button.inline("❌ Cancel", b"addgroup:cancel")]]
     return text, buttons
+
+
+def _dest_screen(user_id):
+    """The numbered destination list for option C: one page, with ✓ on the ones already picked."""
+    choice = pending_choice[user_id]
+    options, page, picked = choice["dest_options"], choice["dest_page"], choice["dest_selected"]
+    pages = max(1, (len(options) + DEST_PAGE_SIZE - 1) // DEST_PAGE_SIZE)
+    start = page * DEST_PAGE_SIZE
+    chunk = options[start:start + DEST_PAGE_SIZE]
+    lines = [f"📤 Where should the posts of {choice['title']} be sent?", "",
+             "Tap the numbers of the groups or channels (you can pick more than one), then tap Done.", ""]
+    for n, (cid, title) in enumerate(chunk, start + 1):
+        lines.append(f"{'✅' if cid in picked else '▫️'} {n} · {title}")
+    lines += ["", f"Page {page + 1} of {pages}"]
+    rows = []
+    for i in range(0, len(chunk), 5):
+        rows.append([Button.inline(("✓ " if cid in picked else "") + str(start + 1 + i + j), f"addgroup:dtoggle:{cid}".encode())
+                     for j, (cid, _t) in enumerate(chunk[i:i + 5])])
+    nav = []
+    if page > 0:
+        nav.append(Button.inline("◀ Back", f"addgroup:dpage:{page - 1}".encode()))
+    if page < pages - 1:
+        nav.append(Button.inline("Next ▶", f"addgroup:dpage:{page + 1}".encode()))
+    if nav:
+        rows.append(nav)
+    rows.append([Button.inline(f"✅ Done ({len(picked)} picked)", b"addgroup:ddone")])
+    rows.append([Button.inline("❌ Cancel", b"addgroup:cancel")])
+    return "\n".join(lines), rows
 
 
 async def handle_addgroup_text(event, bot):
@@ -1205,7 +1286,7 @@ async def handle_addgroup_text(event, bot):
 
 
 async def _offer_mode(send, user_id, chat_id, title):
-    """Sends the A / B choice, unless the group can't be added."""
+    """Sends the A / B / C choice, unless the group can't be added."""
     if chat_id in _BLOCKED_CHAT_IDS:
         pending_add.pop(user_id, None)
         pending_choice.pop(user_id, None)
@@ -1215,7 +1296,7 @@ async def _offer_mode(send, user_id, chat_id, title):
     if chat_id in watched_groups:
         pending_add.pop(user_id, None)
         pending_choice.pop(user_id, None)
-        mode = _mode_label(watched_groups[chat_id]["forward"])
+        mode = _mode_label(watched_groups[chat_id])
         await send(f"ℹ️ {title} is already added ({mode}).\nTo change it, remove it in 📋 Added Groups and add it again.",
                    buttons=[[Button.inline("📋 Added Groups", b"menu:mygroups")],
                             [Button.inline("🏠 Main Menu", b"menu:main")]], parse_mode=None)
@@ -1225,6 +1306,9 @@ async def _offer_mode(send, user_id, chat_id, title):
 
 
 def setup_addgroup_handlers(bot):
+
+    def _active(event):
+        return _is_owner(event) and pending_add.get(event.sender_id)
 
     @bot.on(events.CallbackQuery(data=b"menu:addgroup"))
     async def addgroup_start(event):
@@ -1246,7 +1330,7 @@ def setup_addgroup_handlers(bot):
 
     @bot.on(events.CallbackQuery(pattern=rb"^addgroup:pick:(-?\d+)$"))
     async def addgroup_pick(event):
-        if not _is_owner(event) or not pending_add.get(event.sender_id):
+        if not _active(event):
             await event.answer("This choice has expired. Tap ➕ Add Group again.", alert=True)
             return
         chat_id = int(event.pattern_match.group(1))
@@ -1256,24 +1340,86 @@ def setup_addgroup_handlers(bot):
             return
         await _offer_mode(event.edit, event.sender_id, chat_id, options[chat_id])
 
-    @bot.on(events.CallbackQuery(pattern=rb"^addgroup:mode:(store|fwd)$"))
+    @bot.on(events.CallbackQuery(pattern=rb"^addgroup:mode:(store|fwd|send)$"))
     async def addgroup_mode(event):
         uid = event.sender_id
         choice = pending_choice.get(uid)
-        if not _is_owner(event) or not pending_add.get(uid) or not choice or "chat_id" not in choice:
+        if not _active(event) or not choice or "chat_id" not in choice:
             await event.answer("This choice has expired. Tap ➕ Add Group again.", alert=True)
             return
-        forward = event.pattern_match.group(1) == b"fwd"
+        mode = event.pattern_match.group(1).decode()
+        if mode == "send":  # C: pick the destinations from a numbered list first
+            try:
+                options = await _load_dest_options(choice["chat_id"])
+            except Exception as e:
+                logger.error(f"❌ Could not list the groups: {e}")
+                await event.answer("I couldn't read your group list just now. Try again.", alert=True)
+                return
+            if not options:
+                await event.answer("Your account has no other group or channel to send to.", alert=True)
+                return
+            choice.update(dest_options=options, dest_page=0, dest_selected=set())
+            text, rows = _dest_screen(uid)
+            await event.edit(text, buttons=rows, parse_mode=None)
+            return
         pending_add.pop(uid, None)
         pending_choice.pop(uid, None)
-        watched_groups[choice["chat_id"]] = {"title": choice["title"], "forward": forward, "source": "added"}
+        watched_groups[choice["chat_id"]] = {"title": choice["title"], "mode": mode, "dests": [], "source": "added"}
         saved = _save_added_groups()
-        logger.info(f"✅ Group added ({_mode_label(forward)}): {choice['title']}")
+        label = _mode_label(watched_groups[choice["chat_id"]])
+        logger.info(f"✅ Group added ({label}): {choice['title']}")
         note = "" if saved else "\n\n⚠️ I couldn't save it to disk, so it may be forgotten after a restart."
         await event.edit(
-            f"✅ Added: {choice['title']} ({_mode_label(forward)})\n\n"
+            f"✅ Added: {choice['title']} ({label})\n\n"
             "Its new signals are now saved for Pocket Escalator. The group shows in Pocket Escalator's "
             "list after its next signal." + note,
+            buttons=[[Button.inline("📋 Added Groups", b"menu:mygroups")],
+                     [Button.inline("🏠 Main Menu", b"menu:main")]], parse_mode=None)
+
+    @bot.on(events.CallbackQuery(pattern=rb"^addgroup:dtoggle:(-?\d+)$"))
+    async def addgroup_dest_toggle(event):
+        choice = pending_choice.get(event.sender_id)
+        if not _active(event) or not choice or "dest_options" not in choice:
+            await event.answer("This choice has expired. Tap ➕ Add Group again.", alert=True)
+            return
+        cid = int(event.pattern_match.group(1))
+        picked = choice["dest_selected"]
+        picked.symmetric_difference_update({cid})
+        text, rows = _dest_screen(event.sender_id)
+        await event.edit(text, buttons=rows, parse_mode=None)
+
+    @bot.on(events.CallbackQuery(pattern=rb"^addgroup:dpage:(\d+)$"))
+    async def addgroup_dest_page(event):
+        choice = pending_choice.get(event.sender_id)
+        if not _active(event) or not choice or "dest_options" not in choice:
+            await event.answer("This choice has expired. Tap ➕ Add Group again.", alert=True)
+            return
+        choice["dest_page"] = int(event.pattern_match.group(1))
+        text, rows = _dest_screen(event.sender_id)
+        await event.edit(text, buttons=rows, parse_mode=None)
+
+    @bot.on(events.CallbackQuery(data=b"addgroup:ddone"))
+    async def addgroup_dest_done(event):
+        uid = event.sender_id
+        choice = pending_choice.get(uid)
+        if not _active(event) or not choice or "dest_options" not in choice:
+            await event.answer("This choice has expired. Tap ➕ Add Group again.", alert=True)
+            return
+        dests = [{"chat_id": cid, "title": title} for cid, title in choice["dest_options"]
+                 if cid in choice["dest_selected"]]
+        if not dests:
+            await event.answer("Pick at least one group or channel first.", alert=True)
+            return
+        pending_add.pop(uid, None)
+        pending_choice.pop(uid, None)
+        watched_groups[choice["chat_id"]] = {"title": choice["title"], "mode": "send", "dests": dests, "source": "added"}
+        saved = _save_added_groups()
+        logger.info(f"✅ Group added (C · forward only to {', '.join(d['title'] for d in dests)}): {choice['title']}")
+        note = "" if saved else "\n\n⚠️ I couldn't save it to disk, so it may be forgotten after a restart."
+        await event.edit(
+            f"✅ Added: {choice['title']}\n\nC · forward only. New posts go to:\n"
+            + "\n".join(f"• {d['title']}" for d in dests)
+            + "\n\nNothing is saved to the store for this group. Lines with a link or a @username are left out." + note,
             buttons=[[Button.inline("📋 Added Groups", b"menu:mygroups")],
                      [Button.inline("🏠 Main Menu", b"menu:main")]], parse_mode=None)
 
@@ -1306,7 +1452,7 @@ def setup_addgroup_handlers(bot):
             rows = []
             for cid, cfg in watched_groups.items():
                 origin = " (set in Railway)" if cfg["source"] == "env" else ""
-                lines.append(f"• {cfg['title']} — {_mode_label(cfg['forward'])}{origin}")
+                lines.append(f"• {cfg['title']} — {_mode_label(cfg)}{origin}")
                 if cfg["source"] == "added":
                     rows.append([Button.inline(f"🗑 Remove {cfg['title']}"[:60], f"mygroup:rm:{cid}".encode())])
             text = "\n".join(lines)
@@ -1316,22 +1462,47 @@ def setup_addgroup_handlers(bot):
     logger.info("✅ Add Group handlers registered (➕ Add Group / 📋 Added Groups, owner only)")
 
 
+async def _send_text_to(chat_id, text):
+    """Option C, text: the Rex bot sends it when it is a member and can post there; otherwise the owner's account does."""
+    try:
+        await _BOT.send_message(chat_id, text)
+        return "bot"
+    except Exception:
+        pass
+    try:
+        await _USERBOT.send_message(chat_id, text)
+        return "account"
+    except Exception:
+        await _USERBOT.send_message(chat_id, text, parse_mode=None)  # in case the text's formatting marks were left unmatched
+        return "account"
+
+
+async def _send_post_to(chat_id, message, text):
+    """One post to one destination. Pictures and files always go from the owner's account."""
+    if message.photo or message.document:
+        await _USERBOT.send_file(chat_id, file=message.media, caption=text or None)
+        return "account"
+    return await _send_text_to(chat_id, text)
+
+
 async def handle_watched_group_message(event):
-    """A new post in a group the owner added (or set in EXTRA_SOURCE_GROUPS): saved to the signal store,
-    and also forwarded to the community group when that group was added with forwarding on."""
+    """A new post in a group the owner added (or set in EXTRA_SOURCE_GROUPS).
+    A: saved to the signal store.  B: saved to the store and forwarded to the community group.
+    C: not stored; forwarded to the chosen groups or channels, with promo lines left out."""
     cfg = watched_groups.get(event.chat_id)
     if not cfg:
         return
     message = event.message
     text = message.text or ''
     name = cfg["title"]
-    if text.strip():
+    mode = _mode_of(cfg)
+    if mode in ("store", "fwd") and text.strip():
         try:
             store.save_signal(message.id, text, source_name=name)
             logger.info(f"📥 Saved to store from {name}: {text[:50]!r}")
         except Exception as e:
             logger.error(f"❌ Extra source store error: {e}")
-    if cfg["forward"]:
+    if mode == "fwd":
         try:
             if message.photo or message.document:
                 await _USERBOT.send_file(_DEST["userbot"], file=message.media, caption=text or None)
@@ -1342,6 +1513,17 @@ async def handle_watched_group_message(event):
             logger.info(f"📤 Forwarded from {name}")
         except Exception as e:
             logger.error(f"❌ Forward from {name} error: {e}")  # the store copy above is already done
+    elif mode == "send":
+        clean = strip_promo_lines(text)
+        if not (message.photo or message.document) and not clean:
+            logger.info(f"⏭️ Nothing left to send from {name} after leaving out promo lines")
+            return
+        for dest in cfg.get("dests", []):
+            try:
+                how = await _send_post_to(dest["chat_id"], message, clean)
+                logger.info(f"📤 {name} → {dest['title']} (sent by the {how})")
+            except Exception as e:
+                logger.error(f"❌ {name} → {dest['title']} error: {e}")  # the other destinations still get it
 
 
 # ── Keepalive ping every 4 minutes ─────────────────────────────
@@ -1465,7 +1647,7 @@ async def run_bot():
         try:
             entity = await userbot.get_entity(int(raw) if re.fullmatch(r'-?\d+', raw) else raw)
             title = (getattr(entity, 'title', None) or raw).strip()
-            watched_groups[utils.get_peer_id(entity)] = {"title": title, "forward": False, "source": "env"}
+            watched_groups[utils.get_peer_id(entity)] = {"title": title, "mode": "store", "dests": [], "source": "env"}
             logger.info(f"✅ Extra source (store only): {title}")
         except Exception as e:
             logger.error(f"❌ Extra source '{raw}' error: {e}")  # the rest of the bot keeps running
@@ -1479,8 +1661,8 @@ async def run_bot():
         except Exception as e:
             logger.warning(f"⚠️ Could not refresh the group list: {e}")
     for g in saved_groups:
-        watched_groups[g['chat_id']] = {"title": g['title'], "forward": bool(g.get('forward')), "source": "added"}
-        logger.info(f"✅ Added group ({_mode_label(bool(g.get('forward')))}): {g['title']}")
+        watched_groups[g['chat_id']] = {"title": g['title'], "mode": g['mode'], "dests": g['dests'], "source": "added"}
+        logger.info(f"✅ Added group ({_mode_label(watched_groups[g['chat_id']])}): {g['title']}")
 
     @userbot.on(events.NewMessage(func=lambda e: e.chat_id in watched_groups))
     async def watched_group_handler(event):
