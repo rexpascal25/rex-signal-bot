@@ -1094,6 +1094,7 @@ def setup_agent_handler(bot):
 # ══════════════════════════════════════════════════════════════
 DATA_DIR = os.environ.get('DATA_DIR', '.')
 ADDED_GROUPS_FILE = os.path.join(DATA_DIR, 'added_groups.json')
+DISCONNECTED_FILE = os.path.join(DATA_DIR, 'disconnected_groups.json')  # Railway groups the owner switched off
 
 OWNER_ID = None          # Telegram user id of the SESSION_STRING account, set at start
 _USERBOT = None
@@ -1104,6 +1105,7 @@ _BLOCKED_CHAT_IDS = set()  # the main source group and the community group can't
 # {chat_id: {"title": str, "mode": "store" | "fwd" | "send", "dests": [{"chat_id", "title"}], "source": "env" | "added"}}
 #   store = A (store only), fwd = B (store + community group), send = C (forward only, to "dests")
 watched_groups = {}
+disconnected_groups = {}  # {chat_id: title} Railway groups switched off with the Disconnect button
 pending_add = {}         # {user_id: True} while waiting for a pasted group name
 pending_choice = {}      # {user_id: {"options": {...}, "chat_id", "title", "dest_options", "dest_page", "dest_selected"}}
 DEST_PAGE_SIZE = 10
@@ -1144,6 +1146,27 @@ def _load_added_groups():
         mode = i.get('mode') or ('fwd' if i.get('forward') else 'store')  # files saved before option C
         groups.append({"chat_id": i['chat_id'], "title": i['title'], "mode": mode, "dests": i.get('dests') or []})
     return groups
+
+
+def _load_disconnected():
+    try:
+        with open(DISCONNECTED_FILE, 'r', encoding='utf-8') as f:
+            items = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {i['chat_id']: i.get('title') or str(i['chat_id']) for i in items if isinstance(i, dict) and 'chat_id' in i}
+
+
+def _save_disconnected():
+    items = [{"chat_id": cid, "title": title} for cid, title in disconnected_groups.items()]
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(DISCONNECTED_FILE, 'w', encoding='utf-8') as f:
+            json.dump(items, f, ensure_ascii=False)
+        return True
+    except OSError as e:
+        logger.error(f"❌ Could not save disconnected groups: {e}")
+        return False
 
 
 def _save_added_groups():
@@ -1443,8 +1466,37 @@ def setup_addgroup_handlers(bot):
             logger.info(f"🗑 Group removed: {cfg['title']}")
         await _show_groups(event)
 
+    @bot.on(events.CallbackQuery(pattern=rb"^mygroup:off:(-?\d+)$"))
+    async def mygroup_disconnect(event):
+        if not _is_owner(event):
+            await event.answer("Only the bot owner can manage groups.", alert=True)
+            return
+        chat_id = int(event.pattern_match.group(1))
+        cfg = watched_groups.get(chat_id)
+        if cfg and cfg["source"] == "env":
+            watched_groups.pop(chat_id, None)
+            disconnected_groups[chat_id] = cfg["title"]
+            if not _save_disconnected():
+                await event.answer("Disconnected for now, but I couldn't save it, so a restart may bring it back.", alert=True)
+            logger.info(f"🔌 Railway group disconnected: {cfg['title']}")
+        await _show_groups(event)
+
+    @bot.on(events.CallbackQuery(pattern=rb"^mygroup:on:(-?\d+)$"))
+    async def mygroup_reconnect(event):
+        if not _is_owner(event):
+            await event.answer("Only the bot owner can manage groups.", alert=True)
+            return
+        chat_id = int(event.pattern_match.group(1))
+        title = disconnected_groups.pop(chat_id, None)
+        if title is not None:
+            _save_disconnected()
+            if chat_id not in watched_groups:  # back to how Railway has it: A, store only
+                watched_groups[chat_id] = {"title": title, "mode": "store", "dests": [], "source": "env"}
+            logger.info(f"🔌 Railway group reconnected: {title}")
+        await _show_groups(event)
+
     async def _show_groups(event):
-        if not watched_groups:
+        if not watched_groups and not disconnected_groups:
             text = "📋 Added Groups\n\nNo extra groups yet. Tap ➕ Add Group on the main menu."
             rows = []
         else:
@@ -1455,6 +1507,14 @@ def setup_addgroup_handlers(bot):
                 lines.append(f"• {cfg['title']} — {_mode_label(cfg)}{origin}")
                 if cfg["source"] == "added":
                     rows.append([Button.inline(f"🗑 Remove {cfg['title']}"[:60], f"mygroup:rm:{cid}".encode())])
+                else:
+                    rows.append([Button.inline(f"🔌 Disconnect {cfg['title']}"[:60], f"mygroup:off:{cid}".encode())])
+            off = [(cid, t) for cid, t in disconnected_groups.items() if cid not in watched_groups]
+            if off:
+                lines.append("\nDisconnected (set in Railway, switched off here):")
+                for cid, title in off:
+                    lines.append(f"• {title} — disconnected")
+                    rows.append([Button.inline(f"🔌 Reconnect {title}"[:60], f"mygroup:on:{cid}".encode())])
             text = "\n".join(lines)
         rows.append([Button.inline("🏠 Main Menu", b"menu:main")])
         await event.edit(text, buttons=rows, parse_mode=None)
@@ -1642,11 +1702,17 @@ async def run_bot():
     _DEST["userbot"] = userbot_dest_entity
     _BLOCKED_CHAT_IDS.update({utils.get_peer_id(source_entity), utils.get_peer_id(userbot_dest_entity)})
 
+    disconnected_groups.clear()
+    disconnected_groups.update(_load_disconnected())
     # ── Extra groups: set in EXTRA_SOURCE_GROUPS (saved to the signal store only) ──
     for raw in [g.strip() for g in EXTRA_SOURCE_GROUPS_RAW.split(',') if g.strip()]:
         try:
             entity = await userbot.get_entity(int(raw) if re.fullmatch(r'-?\d+', raw) else raw)
             title = (getattr(entity, 'title', None) or raw).strip()
+            if utils.get_peer_id(entity) in disconnected_groups:
+                disconnected_groups[utils.get_peer_id(entity)] = title
+                logger.info(f"🔌 Extra source switched off (disconnected): {title}")
+                continue
             watched_groups[utils.get_peer_id(entity)] = {"title": title, "mode": "store", "dests": [], "source": "env"}
             logger.info(f"✅ Extra source (store only): {title}")
         except Exception as e:
